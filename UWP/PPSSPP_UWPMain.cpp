@@ -76,6 +76,18 @@ PPSSPP_UWPMain::PPSSPP_UWPMain(App *app, const std::shared_ptr<DX::DeviceResourc
 		if (g_Config.bEnableLogging) {
 			g_logManager.SetFileLogPath(Path(GetLogFile()));
 		}
+#else
+	// Game Vault: the log of this session in the family's shared folder (games\logs), where Game Vault's problem
+	// reports pick it up (no PSP log ever reached a report)
+	try {
+		std::wstring shared = std::wstring(winrt::Windows::Storage::ApplicationData::Current().GetPublisherCacheFolder(L"games").Path()) + L"\\logs";
+		CreateDirectoryW(shared.c_str(), nullptr);
+		const std::wstring file = shared + L"\\PSP (PPSSPP).log";
+		DeleteFileW(file.c_str());   // this session only (the log appends)
+		g_logManager.SetFileLogPath(Path(file));
+		g_logManager.EnableOutput(LogOutput::File);
+	} catch (...) {
+	}
 #endif
 
 	// At this point we have main requirements initialized (Log, Config, NativeInit, Device)
