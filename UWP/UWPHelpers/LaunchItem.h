@@ -37,3 +37,4 @@ std::string GetLaunchItemPath(const winrt::Windows::ApplicationModel::Activation
 // it will launch back 'launchOnExit' if passed with URI 'cmd'
 // if you want to ignore 'launchOnExit' call set it to 'false'
 void CloseLaunchItem(bool launchOnExit = true);
+std::string LaunchItemOnExitUri();   // Game Vault

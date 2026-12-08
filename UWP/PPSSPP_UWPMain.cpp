@@ -42,6 +42,7 @@
 #include "UWPHelpers/StorageManager.h"
 #include "UWPHelpers/StorageAsync.h"
 #include "UWPHelpers/LaunchItem.h"
+#include <winrt/Windows.Gaming.Input.h>
 #include "UWPHelpers/InputHelpers.h"
 #include "Windows/InputDevice.h"
 
@@ -184,6 +185,58 @@ void PPSSPP_UWPMain::UpdateScreenState() {
 
 // Renders the current frame according to the current application state.
 // Returns true if the frame was rendered and is ready to be displayed.
+
+// Game Vault 12-07 (bizzle6791 10-28: one combo back to Game Vault in every emulator): Menu + LB + RB held for 2 s,
+// without View, saves the settings, opens Game Vault (the link's launchOnExit) and ends PPSSPP. Test hook: gv_leave.txt
+// in LocalState. Runs on the emulator thread, which may wait for the launch.
+static void GvPollLeave() {
+	using clock = std::chrono::steady_clock;
+	static clock::time_point since{}, poll{}, filePoll{};
+	static bool done = false;
+	const auto now = clock::now();
+	if (done || now - poll < std::chrono::milliseconds(100))
+		return;
+	poll = now;
+	const std::string uri = LaunchItemOnExitUri();
+	if (uri.empty())
+		return;
+	bool held = false;
+	try {
+		using winrt::Windows::Gaming::Input::GamepadButtons;
+		const auto want = GamepadButtons::Menu | GamepadButtons::LeftShoulder | GamepadButtons::RightShoulder;
+		for (const auto &pad : winrt::Windows::Gaming::Input::Gamepad::Gamepads()) {
+			const auto b = pad.GetCurrentReading().Buttons;
+			held |= (b & want) == want && (b & GamepadButtons::View) != GamepadButtons::View;
+		}
+	} catch (...) {}
+	bool leave = false;
+	if (!held)
+		since = {};
+	else if (since == clock::time_point{})
+		since = now;
+	else if (now - since >= std::chrono::seconds(2))
+		leave = true;
+	if (now - filePoll >= std::chrono::seconds(1)) {
+		filePoll = now;
+		try {
+			const std::wstring f = std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path()) + L"\\gv_leave.txt";
+			if (DeleteFileW(f.c_str()))
+				leave = true;
+		} catch (...) {}
+	}
+	if (!leave)
+		return;
+	done = true;
+	INFO_LOG(Log::System, "Game Vault: Menu + LB + RB held, back to Game Vault");
+	try {
+		g_Config.Save("Game Vault leave");
+	} catch (...) {}
+	try {
+		winrt::Windows::System::Launcher::LaunchUriAsync(winrt::Windows::Foundation::Uri(ToHString(uri))).get();
+	} catch (...) {}
+	std::_Exit(0);
+}
+
 bool PPSSPP_UWPMain::Render() {
 	static bool hasSetThreadName = false;
 	if (!hasSetThreadName) {
@@ -192,6 +245,7 @@ bool PPSSPP_UWPMain::Render() {
 	}
 
 	UpdateScreenState();
+	GvPollLeave();
 
 	NativeFrame(ctx_.get());
 	return true;

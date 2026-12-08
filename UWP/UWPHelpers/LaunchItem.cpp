@@ -142,6 +142,8 @@ public:
 		launchOnExit = std::string();
 	}
 
+	const std::string &LaunchOnExit() const { return launchOnExit; }   // Game Vault
+
 private:
 	IStorageFile storageFile = nullptr;
 	std::string launchPath;
@@ -191,4 +193,9 @@ void CloseLaunchItem(bool launchOnExit) {
 	if (launchItemHandler.IsValid() && launchItemHandler.IsHandled()) {
 		launchItemHandler.Close(launchOnExit);
 	}
+}
+
+// Game Vault 12-07: the address to open after the game (launchOnExit from Game Vault's link), empty if none
+std::string LaunchItemOnExitUri() {
+	return launchItemHandler.LaunchOnExit();
 }
