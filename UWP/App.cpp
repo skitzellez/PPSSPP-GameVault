@@ -3,7 +3,9 @@
 #include "pch.h"
 #include "App.h"
 
+#include <chrono>
 #include <mutex>
+#include <thread>
 
 #include "Common/Net/HTTPClient.h"
 #include "Common/Net/Resolve.h"
@@ -33,11 +35,56 @@ using namespace winrt::Windows::System;
 using namespace winrt::Windows::Foundation;
 using namespace winrt::Windows::Graphics::Display;
 
+// A launcher in the package may start PPSSPP from this module (PPSSPPTopMain, beside wWinMain) and pass this table.
+struct PPSSPPBaseApi {
+	uint32_t size, version;
+	void (*log)(const wchar_t *line);
+	const char *(*av_version_info)();
+	const wchar_t *local_folder;
+	uint8_t *top_base;
+	uint64_t top_size;
+	const wchar_t *top_version;
+	const wchar_t *top_from;
+	void (*mark_good)();
+	void (*set_crash_filter)(long (*filter)(void *exception_pointers));
+};
+static const PPSSPPBaseApi *g_gvBase = nullptr;
+
+// how the last run ended (LocalState\run_state.txt): running, closed, suspended or crashed
+void GvRunState(const char *state) {
+	if (!g_gvBase || !g_gvBase->local_folder)
+		return;
+	const std::wstring path = std::wstring(g_gvBase->local_folder) + L"\\run_state.txt";
+	const HANDLE f = CreateFile2(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+	if (f == INVALID_HANDLE_VALUE)
+		return;
+	DWORD written = 0;
+	WriteFile(f, state, (DWORD)strlen(state), &written, nullptr);
+	FlushFileBuffers(f);
+	CloseHandle(f);
+}
+
 // The main function is only used to initialize our IFrameworkView class.
 int __stdcall wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 	winrt::init_apartment();
+	if (g_gvBase && g_gvBase->version >= 2) {
+		GvRunState("running");
+		if (g_gvBase->set_crash_filter)
+			g_gvBase->set_crash_filter([](void *) -> long { GvRunState("crashed"); return EXCEPTION_CONTINUE_SEARCH; });
+		if (g_gvBase->mark_good)
+			std::thread([] {
+				std::this_thread::sleep_for(std::chrono::seconds(45));
+				g_gvBase->mark_good();
+			}).detach();
+	}
 	CoreApplication::Run(winrt::make<Direct3DApplicationSource>());
+	GvRunState("closed");
 	return 0;
+}
+
+extern "C" __declspec(dllexport) int PPSSPPTopMain(const PPSSPPBaseApi *api) {
+	g_gvBase = api;
+	return wWinMain(nullptr, nullptr, nullptr, 0);
 }
 
 IFrameworkView Direct3DApplicationSource::CreateView() {
@@ -279,6 +326,7 @@ void App::OnSuspending(const IInspectable& sender, const SuspendingEventArgs& ar
 	// aware that a deferral may not be held indefinitely. After about five seconds,
 	// the app will be forced to exit.
 	SuspendingDeferral deferral = args.SuspendingOperation().GetDeferral();
+	GvRunState("suspended");
 	auto app = this;
 
 	std::thread([app, deferral]() {
@@ -294,6 +342,7 @@ void App::OnResuming(const IInspectable& sender, const IInspectable& args) {
 	// Restore any data or state that was unloaded on suspend. By default, data
 	// and state are persisted when resuming from suspend. Note that this event
 	// does not occur if the app was previously terminated.
+	GvRunState("running");
 
 	// Insert your code here.
 }

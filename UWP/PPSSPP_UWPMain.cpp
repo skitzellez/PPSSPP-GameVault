@@ -55,6 +55,8 @@ using namespace winrt::Windows::System::Threading;
 using namespace winrt::Windows::ApplicationModel::DataTransfer;
 using namespace winrt::Windows::Devices::Enumeration;
 
+void GvRunState(const char *state);  // App.cpp: how the last run ended
+
 // TODO: Use Microsoft::WRL::ComPtr<> for D3D11 objects?
 // TODO: See https://github.com/Microsoft/Windows-universal-samples/tree/master/Samples/WindowsAudioSession for WASAPI with UWP
 // TODO: Low latency input: https://github.com/Microsoft/Windows-universal-samples/tree/master/Samples/LowLatencyInput/cpp
@@ -234,6 +236,7 @@ static void GvPollLeave() {
 	try {
 		winrt::Windows::System::Launcher::LaunchUriAsync(winrt::Windows::Foundation::Uri(ToHString(uri))).get();
 	} catch (...) {}
+	GvRunState("closed");
 	std::_Exit(0);
 }
 
@@ -587,6 +590,7 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 
 	case SystemRequestType::EXIT_APP:
 	{
+		GvRunState("closed");
 		bool state = false;
 		ExecuteTask(state, winrt::Windows::UI::ViewManagement::ApplicationView::GetForCurrentView().TryConsolidateAsync());
 		if (!state) {

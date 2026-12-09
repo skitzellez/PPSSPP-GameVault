@@ -284,6 +284,9 @@
     <ClCompile Include="..\Windows\InputDevice.cpp" />
     <ClCompile Include="..\Windows\XinputDevice.cpp" />
     <ClCompile Include="App.cpp" />
+    <ClCompile Include="GvModuleThrow.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="Common\DeviceResources.cpp" />
     <ClCompile Include="NKCodeFromWindowsSystem.cpp" />
     <ClCompile Include="PPSSPP_UWPMain.cpp" />
