@@ -69,9 +69,10 @@
 	#define Crash() {__debugbreak();}
 #endif // WIN32 ndef
 
+// Emscripten counts as X86 (for its SSE emulation), but can't use x86intrin.h.
 #if defined(_MSC_VER)
 #include <cstdlib>
-#elif (PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64))
+#elif (PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)) && !defined(__EMSCRIPTEN__)
 #include <x86intrin.h>
 #endif
 
@@ -90,7 +91,7 @@
 inline u32 __rotl(u32 x, int shift) {
 #if defined(_MSC_VER)
 	return _rotl(x, shift);
-#elif (PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64))
+#elif (PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)) && !defined(__EMSCRIPTEN__)
 	return __rold(x, shift);
 #else
 	shift &= 31;
@@ -113,7 +114,7 @@ inline u64 __rotl64(u64 x, unsigned int shift){
 inline u32 __rotr(u32 x, int shift) {
 #if defined(_MSC_VER)
 	return _rotr(x, shift);
-#elif (PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64))
+#elif (PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)) && !defined(__EMSCRIPTEN__)
 	return __rord(x, shift);
 #else
     shift &= 31;
@@ -132,3 +133,19 @@ inline u64 __rotr64(u64 x, unsigned int shift){
 	return (x >> n) | (x << (64 - n));
 #endif
 }
+
+// --- GCC / Clang / Intel Definition ---
+#if defined(__GNUC__) || defined(__clang__)
+#define ATTR_FORMAT_PRINTF(fmt_idx, first_arg_idx) \
+        __attribute__((format(printf, fmt_idx, first_arg_idx)))
+#else
+#define ATTR_FORMAT_PRINTF(fmt_idx, first_arg_idx)
+#endif
+
+// --- MSVC Definition ---
+#if defined(_MSC_VER)
+#include <sal.h>
+#define MSVC_FORMAT_PRINTF _Printf_format_string_
+#else
+#define MSVC_FORMAT_PRINTF
+#endif

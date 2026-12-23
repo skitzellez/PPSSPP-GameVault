@@ -3,7 +3,6 @@
 #include "Common/GPU/OpenGL/GLFeatures.h"
 #include "Common/GPU/thin3d.h"
 #include "Common/Thread/ThreadUtil.h"
-#include "Common/VR/PPSSPPVR.h"
 
 #include "Common/Log.h"
 #include "Common/TimeUtil.h"
@@ -17,14 +16,7 @@
 #define VLOG(...)
 #endif
 
-std::thread::id renderThreadId;
-
 GLRTexture::GLRTexture(const Draw::DeviceCaps &caps, int width, int height, int depth, int numMips) {
-	if (caps.textureNPOTFullySupported) {
-		canWrap = true;
-	} else {
-		canWrap = isPowerOf2(width) && isPowerOf2(height);
-	}
 	w = width;
 	h = height;
 	d = depth;
@@ -43,23 +35,25 @@ GLRenderManager::GLRenderManager(HistoryBuffer<FrameTimeData, FRAME_TIME_HISTORY
 }
 
 GLRenderManager::~GLRenderManager() {
-	_dbg_assert_(!runCompileThread_);
-
 	for (int i = 0; i < MAX_INFLIGHT_FRAMES; i++) {
 		_assert_(frameData_[i].deleter.IsEmpty());
 		_assert_(frameData_[i].deleter_prev.IsEmpty());
 	}
 	// Was anything deleted during shutdown?
-	deleter_.Perform(this, skipGLCalls_);
+	deleter_.Perform(this);
 	_assert_(deleter_.IsEmpty());
 }
 
 void GLRenderManager::ThreadStart(Draw::DrawContext *draw) {
+	INFO_LOG(Log::G3D, "GLRenderManager::ThreadStart begin");
+
 	queueRunner_.CreateDeviceObjects();
-	renderThreadId = std::this_thread::get_id();
+
+	exitNotified_ = false;
+	hitExit_ = false;
 
 	if (newInflightFrames_ != -1) {
-		INFO_LOG(Log::G3D, "Updating inflight frames to %d", newInflightFrames_);
+		INFO_LOG(Log::G3D, "OpenGL: Updating inflight frames to %d", newInflightFrames_);
 		inflightFrames_ = newInflightFrames_;
 		newInflightFrames_ = -1;
 	}
@@ -96,40 +90,53 @@ void GLRenderManager::ThreadStart(Draw::DrawContext *draw) {
 	} else {
 		bufferStrategy_ = GLBufferStrategy::SUBDATA;
 	}
+
+	INFO_LOG(Log::G3D, "GLRenderManager::ThreadStart end");
 }
 
 void GLRenderManager::ThreadEnd() {
 	INFO_LOG(Log::G3D, "GLRenderManager::ThreadEnd begin");
 
-	runCompileThread_ = false;
-
 	queueRunner_.DestroyDeviceObjects();
 
 	VLOG("  PULL: Quitting");
 
-	// Good time to run all the deleters to get rid of leftover objects.
+	// Good time to run all the deleters to get rid of leftover objects. The context is still current.
 	for (int i = 0; i < MAX_INFLIGHT_FRAMES; i++) {
-		// Since we're in shutdown, we should skip the GL calls on Android.
-		frameData_[i].deleter.Perform(this, skipGLCalls_);
-		frameData_[i].deleter_prev.Perform(this, skipGLCalls_);
+		frameData_[i].deleter.Perform(this);
+		frameData_[i].deleter_prev.Perform(this);
 	}
-	deleter_.Perform(this, skipGLCalls_);
-	for (int i = 0; i < (int)steps_.size(); i++) {
-		delete steps_[i];
-	}
-	steps_.clear();
+	deleter_.Perform(this);
+	// Steps that never got submitted. A dry run frees the data they own (texture uploads etc), and the steps.
+	queueRunner_.RunInitSteps(initSteps_, true);
 	initSteps_.clear();
+	queueRunner_.RunSteps(steps_, frameData_[0], true);
+	steps_.clear();
 	INFO_LOG(Log::G3D, "GLRenderManager::ThreadEnd end");
+}
+
+void GLRenderManager::NotifyEmuThreadExit() {
+	_dbg_assert_(!exitNotified_);
+	_dbg_assert_(!hitExit_);
+	exitNotified_ = true;
+	// We need to make sure that the render thread isn't waiting for more work, since the emu thread is gone.
+	// This is a bit of a hack, but it works.
+	GLRRenderThreadTask *task = new GLRRenderThreadTask(GLRRunType::EXIT);
+	{
+		std::unique_lock<std::mutex> lock(pushMutex_);
+		renderThreadQueue_.push(task);
+	}
+	pushCondVar_.notify_one();
 }
 
 // Unlike in Vulkan, this isn't a full independent function, instead it gets called every frame.
 //
 // This means that we have to block and run the render queue until we've presented one frame,
 // at which point we can leave.
-//
-// NOTE: If run_ is true, we WILL run a task!
-bool GLRenderManager::ThreadFrame(bool waitIfEmpty) {
-	_assert_(runCompileThread_);
+bool GLRenderManager::ThreadFrame() {
+	if (hitExit_) {
+		return false;
+	}
 
 	GLRRenderThreadTask *task = nullptr;
 
@@ -139,20 +146,16 @@ bool GLRenderManager::ThreadFrame(bool waitIfEmpty) {
 		// to keep things uniform.
 		{
 			std::unique_lock<std::mutex> lock(pushMutex_);
-
-			if (!waitIfEmpty && renderThreadQueue_.empty()) {
-				lock.unlock();
-				// Oh, host wanted out. Let's leave, and also let's notify the host.
-				// This is unlike Vulkan too which can just block on the thread existing.
-				std::unique_lock<std::mutex> lock(syncMutex_);
-				syncCondVar_.notify_one();
-				syncDone_ = true;
-				return false;
-			}
-
 			pushCondVar_.wait(lock, [this] { return !renderThreadQueue_.empty(); });
 			task = renderThreadQueue_.front();
 			renderThreadQueue_.pop();
+		}
+
+		if (task->runType == GLRRunType::EXIT) {
+			VLOG("  PULL: Frame %d EXIT (%0.3f)", task->frame, time_now_d());
+			delete task;
+			hitExit_ = true;
+			return false;
 		}
 
 		// Render the scene.
@@ -164,18 +167,7 @@ bool GLRenderManager::ThreadFrame(bool waitIfEmpty) {
 		}
 		delete task;
 	};
-
 	return true;
-}
-
-void GLRenderManager::StartThread() {
-	// There's not really a lot to do here anymore.
-	INFO_LOG(Log::G3D, "GLRenderManager::StartThread()");
-	if (!runCompileThread_) {
-		runCompileThread_ = true;
-	} else {
-		INFO_LOG(Log::G3D, "GL submission thread was already running.");
-	}
 }
 
 std::string GLRenderManager::GetGpuProfileString() const {
@@ -210,6 +202,8 @@ void GLRenderManager::BindFramebufferAsRenderTarget(GLRFramebuffer *fb, GLRRende
 	step->render.color = color;
 	step->render.depth = depth;
 	step->render.stencil = stencil;
+	step->render.numDraws = 0;
+	step->render.waitForPrevious = false;
 	step->tag = tag;
 	steps_.push_back(step);
 
@@ -235,6 +229,7 @@ void GLRenderManager::BindFramebufferAsRenderTarget(GLRFramebuffer *fb, GLRRende
 		data.clear.clearMask = clearMask;
 		data.clear.colorMask = 0xF;
 		step->commands.push_back(data);
+		step->render.numDraws++;
 	}
 	curRenderStep_ = step;
 
@@ -259,6 +254,7 @@ void GLRenderManager::BindFramebufferAsTexture(GLRFramebuffer *fb, int binding, 
 	data.bind_fb_texture.aspect = aspectBit;
 	curRenderStep_->commands.push_back(data);
 	curRenderStep_->dependencies.insert(fb);
+	textureBindings_[binding] = { nullptr, fb, aspectBit };
 }
 
 void GLRenderManager::CopyFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLRFramebuffer *dst, GLOffset2D dstPos, int aspectMask, const char *tag) {
@@ -276,6 +272,34 @@ void GLRenderManager::CopyFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLR
 	steps_.push_back(step);
 }
 
+// Whether the depth buffer's contents matter to, or are changed by, anything recorded in the pass so far.
+static bool PassHasUsedDepth(const GLRStep &step) {
+	// Passes start with the depth test off.
+	bool depthTest = false;
+	for (const GLRRenderData &c : step.commands) {
+		switch (c.cmd) {
+		case GLRRenderCommand::DEPTH:
+			depthTest = c.depth.enabled != 0;
+			break;
+		case GLRRenderCommand::CLEAR:
+			if (c.clear.clearMask & GL_DEPTH_BUFFER_BIT) {
+				return true;
+			}
+			break;
+		case GLRRenderCommand::INVALIDATE:
+			return true;
+		case GLRRenderCommand::DRAW:
+			if (depthTest) {
+				return true;
+			}
+			break;
+		default:
+			break;
+		}
+	}
+	return false;
+}
+
 void GLRenderManager::BlitFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLRFramebuffer *dst, GLRect2D dstRect, int aspectMask, bool filter, const char *tag) {
 	GLRStep *step = new GLRStep{ GLRStepType::BLIT };
 	step->blit.srcRect = srcRect;
@@ -289,6 +313,17 @@ void GLRenderManager::BlitFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLR
 	bool fillsDst = dst && dstRect.x == 0 && dstRect.y == 0 && dstRect.w == dst->width && dstRect.h == dst->height;
 	if (!fillsDst)
 		step->dependencies.insert(dst);
+
+	// Depth often gets copied into a framebuffer just after the first draws to it, which may not use depth. Blit
+	// before the pass then, since splitting it in two is expensive on tiled GPUs. Colin McRae Rally 2005 does this
+	// twice per frame.
+	GLRStep *pass = curRenderStep_;
+	if (aspectMask == GL_DEPTH_BUFFER_BIT && src != dst && pass && !steps_.empty() && steps_.back() == pass &&
+		pass->stepType == GLRStepType::RENDER && pass->render.framebuffer == dst &&
+		pass->render.depth == GLRRenderPassAction::KEEP && !PassHasUsedDepth(*pass)) {
+		steps_.insert(steps_.end() - 1, step);
+		return;
+	}
 	steps_.push_back(step);
 }
 
@@ -307,20 +342,7 @@ bool GLRenderManager::CopyFramebufferToMemory(GLRFramebuffer *src, int aspectBit
 	curRenderStep_ = nullptr;
 	FlushSync();
 
-	Draw::DataFormat srcFormat;
-	if (aspectBits & GL_COLOR_BUFFER_BIT) {
-		srcFormat = Draw::DataFormat::R8G8B8A8_UNORM;
-	} else if (aspectBits & GL_STENCIL_BUFFER_BIT) {
-		// Copies from stencil are always S8.
-		srcFormat = Draw::DataFormat::S8;
-	} else if (aspectBits & GL_DEPTH_BUFFER_BIT) {
-		// TODO: Do this properly.
-		srcFormat = Draw::DataFormat::D24_S8;
-	} else {
-		return false;
-	}
-	queueRunner_.CopyFromReadbackBuffer(src, w, h, srcFormat, destFormat, pixelStride, pixels);
-	return true;
+	return queueRunner_.CopyFromReadbackBuffer(src, w, h, destFormat, pixelStride, pixels);
 }
 
 void GLRenderManager::CopyImageToMemorySync(GLRTexture *texture, int mipLevel, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, const char *tag) {
@@ -336,16 +358,16 @@ void GLRenderManager::CopyImageToMemorySync(GLRTexture *texture, int mipLevel, i
 	curRenderStep_ = nullptr;
 	FlushSync();
 
-	queueRunner_.CopyFromReadbackBuffer(nullptr, w, h, Draw::DataFormat::R8G8B8A8_UNORM, destFormat, pixelStride, pixels);
+	queueRunner_.CopyFromReadbackBuffer(nullptr, w, h, destFormat, pixelStride, pixels);
 }
 
 void GLRenderManager::BeginFrame(bool enableProfiling) {
+	_dbg_assert_(!exitNotified_);
+	_dbg_assert_(!hitExit_);
+
 #ifdef _DEBUG
 	curProgram_ = nullptr;
 #endif
-
-	// Shouldn't call BeginFrame unless we're in a run state.
-	_dbg_assert_(runCompileThread_);
 
 	int curFrame = GetCurFrame();
 
@@ -402,10 +424,13 @@ void GLRenderManager::Finish() {
 	task->frame = curFrame;
 	{
 		std::unique_lock<std::mutex> lock(pushMutex_);
-		task->initSteps = std::move(initSteps_);
+		{
+			std::lock_guard<std::mutex> initLock(initStepsMutex_);
+			task->initSteps = std::move(initSteps_);
+			initSteps_.clear();
+		}
 		task->steps = std::move(steps_);
 		renderThreadQueue_.push(task);
-		initSteps_.clear();
 		steps_.clear();
 		pushCondVar_.notify_one();
 	}
@@ -470,15 +495,16 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
 	if (!frameData.hasBegun) {
 		frameData.hasBegun = true;
 
-		frameData.deleter_prev.Perform(this, skipGLCalls_);
+		frameData.deleter_prev.Perform(this);
 		frameData.deleter_prev.Take(frameData.deleter);
 	}
 
 	// queueRunner_.LogSteps(stepsOnThread);
-	queueRunner_.RunInitSteps(task.initSteps, skipGLCalls_);
+	queueRunner_.RunInitSteps(task.initSteps, false);
 
 	// Run this after RunInitSteps so any fresh GLRBuffers for the pushbuffers can get created.
-	if (!skipGLCalls_) {
+	{
+		std::lock_guard<std::mutex> lock(pushBuffersMutex_);
 		for (auto iter : frameData.activePushBuffers) {
 			iter->Flush();
 			iter->UnmapDevice();
@@ -489,22 +515,14 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
 		frameData.profile.cpuStartTime = time_now_d();
 	}
 
-	if (IsVREnabled()) {
-		int passes = GetVRPassesCount();
-		for (int i = 0; i < passes; i++) {
-			PreVRFrameRender(i);
-			queueRunner_.RunSteps(task.steps, frameData, skipGLCalls_, i < passes - 1, true);
-			PostVRFrameRender();
-		}
-	} else {
-		queueRunner_.RunSteps(task.steps, frameData, skipGLCalls_, false, false);
-	}
+	queueRunner_.RunSteps(task.steps, frameData, false);
 
 	if (frameData.profile.enabled) {
 		frameData.profile.cpuEndTime = time_now_d();
 	}
 
-	if (!skipGLCalls_) {
+	{
+		std::lock_guard<std::mutex> lock(pushBuffersMutex_);
 		for (auto iter : frameData.activePushBuffers) {
 			iter->MapDevice(bufferStrategy_);
 		}
@@ -542,7 +560,11 @@ void GLRenderManager::FlushSync() {
 
 		std::unique_lock<std::mutex> lock(pushMutex_);
 		renderThreadQueue_.push(task);
-		renderThreadQueue_.back()->initSteps = std::move(initSteps_);
+		{
+			std::lock_guard<std::mutex> initLock(initStepsMutex_);
+			renderThreadQueue_.back()->initSteps = std::move(initSteps_);
+			initSteps_.clear();
+		}
 		renderThreadQueue_.back()->steps = std::move(steps_);
 		pushCondVar_.notify_one();
 		steps_.clear();

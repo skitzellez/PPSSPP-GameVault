@@ -20,13 +20,20 @@
 #include "Common/Math/SIMDHeaders.h"
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
+#include "Common/Math/CrossSIMD.h"
+#include <cmath>
+
+#include "Common/VR/PPSSPPVR.h"
+#include "Core/Config.h"
+#include "Core/HLE/sceCtrl.h"
 #include "Core/MemMap.h"
+#include "Core/System.h"
 #include "GPU/ge_constants.h"
 #include "GPU/GPUCommon.h"
 #include "GPU/GPUState.h"
 
 // This must be aligned so that the matrices within are aligned.
-alignas(16) GPUgstate gstate;
+alignas(16) GEState gstate;
 // Let's align this one too for good measure.
 alignas(16) GPUStateCache gstate_c;
 
@@ -101,7 +108,7 @@ static const u32_le *LoadMatrix(const u32_le *cmds, float *mtx, int sz) {
 	return cmds;
 }
 
-void GPUgstate::Reset() {
+void GEState::Reset() {
 	memset(gstate.cmdmem, 0, sizeof(gstate.cmdmem));
 	for (int i = 0; i < 256; i++) {
 		gstate.cmdmem[i] = i << 24;
@@ -116,10 +123,10 @@ void GPUgstate::Reset() {
 
 	savedContextVersion = 1;
 
-	gstate_c.Dirty(DIRTY_CULL_PLANES);
+	gstate_c.Dirty(DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX);
 }
 
-void GPUgstate::Save(u32_le *ptr) {
+void GEState::Save(u32_le *ptr) {
 	// Not sure what the first 10 values are, exactly, but these seem right.
 	ptr[5] = gstate_c.vertexAddr;
 	ptr[6] = gstate_c.indexAddr;
@@ -167,8 +174,8 @@ void GPUgstate::Save(u32_le *ptr) {
 	}
 }
 
-void GPUgstate::FastLoadBoneMatrix(u32 addr) {
-	const u32_le *src = (const u32_le *)Memory::GetPointerUnchecked(addr);
+void GEState::FastLoadBoneMatrix(u32 addr) {
+	const u32 *src = (const u32 *)Memory::GetPointerUnchecked(addr);
 	u32 num = boneMatrixNumber;
 	u32 *dst = (u32 *)(boneMatrix + (num & 0x7F));
 
@@ -176,15 +183,9 @@ void GPUgstate::FastLoadBoneMatrix(u32 addr) {
 	__m128i row1 = _mm_slli_epi32(_mm_loadu_si128((const __m128i *)src), 8);
 	__m128i row2 = _mm_slli_epi32(_mm_loadu_si128((const __m128i *)(src + 4)), 8);
 	__m128i row3 = _mm_slli_epi32(_mm_loadu_si128((const __m128i *)(src + 8)), 8);
-	if ((num & 0x3) == 0) {
-		_mm_store_si128((__m128i *)dst, row1);
-		_mm_store_si128((__m128i *)(dst + 4), row2);
-		_mm_store_si128((__m128i *)(dst + 8), row3);
-	} else {
-		_mm_storeu_si128((__m128i *)dst, row1);
-		_mm_storeu_si128((__m128i *)(dst + 4), row2);
-		_mm_storeu_si128((__m128i *)(dst + 8), row3);
-	}
+	_mm_storeu_si128((__m128i *)dst, row1);
+	_mm_storeu_si128((__m128i *)(dst + 4), row2);
+	_mm_storeu_si128((__m128i *)(dst + 8), row3);
 #elif PPSSPP_ARCH(ARM_NEON)
 	const uint32x4_t row1 = vshlq_n_u32(vld1q_u32(src), 8);
 	const uint32x4_t row2 = vshlq_n_u32(vld1q_u32(src + 4), 8);
@@ -192,6 +193,13 @@ void GPUgstate::FastLoadBoneMatrix(u32 addr) {
 	vst1q_u32(dst, row1);
 	vst1q_u32(dst + 4, row2);
 	vst1q_u32(dst + 8, row3);
+#elif !CROSSSIMD_SLOW
+	Vec4F32 row1 = Vec4F32::LoadF24x4(src);
+	Vec4F32 row2 = Vec4F32::LoadF24x4(src + 4);
+	Vec4F32 row3 = Vec4F32::LoadF24x4(src + 8);
+	row1.Store((float *)dst);
+	row2.Store((float *)(dst + 4));
+	row3.Store((float *)(dst + 8));
 #else
 	for (int i = 0; i < 12; i++) {
 		dst[i] = src[i] << 8;
@@ -202,7 +210,11 @@ void GPUgstate::FastLoadBoneMatrix(u32 addr) {
 	gstate.boneMatrixNumber = (GE_CMD_BONEMATRIXNUMBER << 24) | (num & 0x00FFFFFF);
 }
 
-void GPUgstate::Restore(const u32_le *ptr) {
+void GEState::Restore(const u32_le *ptr) {
+	Restore(ptr, savedContextVersion == 0);
+}
+
+void GEState::Restore(const u32_le *ptr, bool oldLayout) {
 	// Not sure what the first 10 values are, exactly, but these seem right.
 	gstate_c.vertexAddr = ptr[5];
 	gstate_c.indexAddr = ptr[6];
@@ -216,7 +228,7 @@ void GPUgstate::Restore(const u32_le *ptr) {
 		}
 	}
 
-	if (savedContextVersion == 0) {
+	if (oldLayout) {
 		if (Memory::IsValidAddress(getClutAddress()))
 			loadclut = *cmds++;
 		boneMatrixNumber = *cmds++;
@@ -248,7 +260,7 @@ void GPUgstate::Restore(const u32_le *ptr) {
 	if (gpu)
 		gpu->ResetMatrices();
 
-	gstate_c.Dirty(DIRTY_CULL_PLANES);
+	gstate_c.Dirty(DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX);
 }
 
 bool vertTypeIsSkinningEnabled(u32 vertType) {
@@ -262,7 +274,7 @@ struct GPUStateCache_v0 {
 	u32 offsetAddr;
 
 	bool textureChanged;
-	bool textureFullAlpha;
+	bool textureSolidAlpha;
 	bool vertexFullAlpha;
 	bool framebufChanged;
 
@@ -287,10 +299,9 @@ void GPUStateCache::DoState(PointerWrap &p) {
 		indexAddr = old.indexAddr;
 		offsetAddr = old.offsetAddr;
 		gstate_c.Dirty(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
-		textureFullAlpha = old.textureFullAlpha;
+		textureSolidAlpha = old.textureSolidAlpha;
 		vertexFullAlpha = old.vertexFullAlpha;
 		skipDrawReason = old.skipDrawReason;
-		uv = old.uv;
 
 		savedContextVersion = 0;
 	} else {
@@ -300,14 +311,23 @@ void GPUStateCache::DoState(PointerWrap &p) {
 
 		uint8_t textureChanged = 0;
 		Do(p, textureChanged);  // legacy
-		gstate_c.Dirty(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
-		Do(p, textureFullAlpha);
+		if (p.mode == p.MODE_READ) {
+			gstate_c.Dirty(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
+		}
+		Do(p, textureSolidAlpha);
 		Do(p, vertexFullAlpha);
 		bool framebufChanged = false;  // legacy
 		Do(p, framebufChanged);
 
+		// Minimized is about the host window now, whatever it was when the state was saved.
+		const u32 hostSkipDraw = skipDrawReason & SKIPDRAW_WINDOW_MINIMIZED;
 		Do(p, skipDrawReason);
+		if (p.mode == p.MODE_READ) {
+			skipDrawReason = (skipDrawReason & ~SKIPDRAW_WINDOW_MINIMIZED) | hostSkipDraw;
+		}
 
+		// Legacy, remove in the next bump.
+		UVScale uv{};
 		Do(p, uv);
 
 		bool oldFlipTexture = false;
@@ -341,8 +361,11 @@ void GPUStateCache::DoState(PointerWrap &p) {
 	Do(p, actualTextureHeight);
 	// curTextureXOffset and curTextureYOffset don't need to be saved.  Well, the above don't either...
 
-	Do(p, vpWidth);
-	Do(p, vpHeight);
+	// previously vpWidth, vpHeight. Remove in future versions.
+	float dummy = 0.0f;
+	Do(p, dummy);
+	Do(p, dummy);
+
 	if (s == 4) {
 		float oldDepth = 1.0f;
 		Do(p, oldDepth);
@@ -358,40 +381,41 @@ void GPUStateCache::DoState(PointerWrap &p) {
 		Do(p, savedContextVersion);
 	}
 
-	if (p.GetMode() == PointerWrap::MODE_READ)
-		gstate_c.Dirty(DIRTY_CULL_PLANES);
+	if (p.GetMode() == PointerWrap::MODE_READ) {
+		gstate_c.Dirty(DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX);
+	}
 }
 
-static const char *const g_gpuUseFlagNames[32] = {
+static constexpr const char * g_gpuUseFlagNames[32] = {
 	"GPU_USE_DUALSOURCE_BLEND",
 	"GPU_USE_LIGHT_UBERSHADER",
 	"GPU_USE_FRAGMENT_TEST_CACHE",
 	"GPU_USE_VS_RANGE_CULLING",
 	"GPU_USE_BLEND_MINMAX",
 	"GPU_USE_LOGIC_OP",
-	"GPU_USE_FRAGMENT_UBERSHADER",
-	"GPU_USE_TEXTURE_NPOT",
+	"GPU_USE_SHADER_LOD_BIAS",
+	"GPU_USE_SCREEN_LINEAR_COLOR",
 	"GPU_USE_ANISOTROPY",
 	"GPU_USE_CLEAR_RAM_HACK",
-	"GPU_USE_INSTANCE_RENDERING",
-	"GPU_USE_VERTEX_TEXTURE_FETCH",
-	"GPU_USE_TEXTURE_FLOAT",
+	"GPU_USE_FRAGMENT_DEPTH_WRITE",
+	"GPU_USE_ZERO_TO_ONE_DEPTH",
+	"N/A",
 	"GPU_USE_16BIT_FORMATS",
 	"GPU_USE_DEPTH_CLAMP",
 	"GPU_USE_TEXTURE_LOD_CONTROL",
 	"GPU_USE_DEPTH_TEXTURE",
-	"GPU_USE_ACCURATE_DEPTH",
-	"GPU_USE_GS_CULLING",
 	"N/A",
+	"N/A",
+	"GPU_USE_FRAMEBUFFER_ARRAYS",
 	"GPU_USE_FRAMEBUFFER_FETCH",
-	"GPU_SCALE_DEPTH_FROM_24BIT_TO_16BIT",
+	"N/A",
 	"GPU_ROUND_FRAGMENT_DEPTH_TO_16BIT",
 	"GPU_ROUND_DEPTH_TO_16BIT",
 	"GPU_USE_CLIP_DISTANCE",
 	"GPU_USE_CULL_DISTANCE",
-	"N/A", // bit 26
-	"N/A", // bit 27
-	"N/A", // bit 28
+	"GPU_USE_SHADER_BLENDING", // bit 26
+	"GPU_USE_NONBUFFERED_FLIP", // bit 27
+	"GPU_USE_PRE_ROTATION", // bit 28
 	"GPU_USE_VIRTUAL_REALITY",
 	"GPU_USE_SINGLE_PASS_STEREO",
 	"GPU_USE_SIMPLE_STEREO_PERSPECTIVE",
@@ -422,4 +446,112 @@ bool GPUStateCache::SetUseFlags(const u32 newFlags) {
 		useFlags_ = newFlags;
 	}
 	return useFlagsChanged;
+}
+
+const float *GetRenderProjMatrix(float temp[16]) {
+	const float *m = gstate.projMatrix;
+	const float percent = g_Config.fFieldOfViewPercentage;
+	const float aspect = g_Config.fProjectionAspectRatio;
+	// Only perspective projections (Z feeds W). Orthographic ones are usually 2D, like a HUD.
+	if ((percent == 100.0f && aspect == 1.0f) || percent <= 0.0f || aspect <= 0.0f || m[11] == 0.0f || !gstate_c.cameraHacksActive) {
+		return m;
+	}
+	// Scaling clip X and Y by 1/k looks the same as scaling W by k (what VR's field of view setting
+	// does), but leaves depth alone. The aspect ratio, relative to 480:272, widens X only.
+	const float yScale = 100.0f / percent;
+	const float xScale = yScale / aspect;
+	for (int i = 0; i < 16; i += 4) {
+		temp[i] = m[i] * xScale;
+		temp[i + 1] = m[i + 1] * yScale;
+		temp[i + 2] = m[i + 2];
+		temp[i + 3] = m[i + 3];
+	}
+	return temp;
+}
+
+void UpdateCameraHacksForFrame() {
+	// VR applies the camera offsets itself, and has its own field of view setting.
+	gstate_c.cameraHacksActive = g_Config.b3DCameraHacks && !gstate_c.Use(GPU_USE_VIRTUAL_REALITY) && !(__CtrlPeekButtons() & CTRL_SCREEN);
+	gstate_c.cameraOffsetActive = gstate_c.cameraHacksActive &&
+		(g_Config.fCameraDistance != 0.0f || g_Config.fCameraHeight != 0.0f || g_Config.fCameraSide != 0.0f || g_Config.fCameraPitch != 0.0f);
+	gstate_c.cameraChanged = gstate_c.cameraOffsetActive ||
+		(gstate_c.cameraHacksActive && (g_Config.fFieldOfViewPercentage != 100.0f || g_Config.fProjectionAspectRatio != 1.0f));
+	if (gstate_c.cameraOffsetActive || gstate_c.Use(GPU_USE_SIMPLE_STEREO_PERSPECTIVE)) {
+		// The offsets need the game's world scale and mirroring, and flat stereo's eye separation the scale.
+		// Loaded here, so the hacks can be turned on in-game.
+		PSP_CoreParameter().compat.LoadVR();
+	}
+}
+
+// The VR camera's offsets (VRCamera* in the ini) on a flat screen. This is UpdateVRViewMatrices() and
+// UpdateVRView() in Common/VR/PPSSPPVR.cpp with the head pose at identity and no reprojection, the way the
+// VRForce developer setting ran them without a headset, worked out for a rotation around X only.
+const float *GetRenderViewMatrix(float temp[12]) {
+	const float *v = gstate.viewMatrix;
+	if (!gstate_c.cameraOffsetActive) {
+		return v;
+	}
+
+	// 2D draws keep the game's camera.
+	const float *p = gstate.projMatrix;
+	if (IsProjection2D(p)) {
+		return v;
+	}
+
+	const VRCompat &compat = PSP_CoreParameter().compat.vrCompat();
+	if (compat.IdentityViewHack) {
+		bool viewIdentity = true;
+		for (int i = 0; i < 12; i++) {
+			const float identity = (i % 4 == 0) ? 1.0f : 0.0f;
+			if (fabsf(v[i] - identity) > 0.001f) {
+				viewIdentity = false;
+				break;
+			}
+		}
+		if (viewIdentity) {
+			return v;
+		}
+	}
+
+	// Which axes the game's projection mirrors (UpdateVRParams).
+	const float mirrorX = p[0] < 0.0f ? -1.0f : 1.0f;
+	const float mirrorY = p[5] < 0.0f ? -1.0f : 1.0f;
+	const float mirrorZ = p[10] > 0.0f ? -1.0f : 1.0f;
+	int variant = 1 + (p[0] < 0.0f) + ((p[5] < 0.0f) << 1) + ((p[10] < 0.0f) << 2);
+	if (compat.MirroringVariant > 0) {
+		variant = compat.MirroringVariant;
+	}
+	const bool mirrorPitch = variant > 2;
+
+	const float scale = GetWorldUnitsPerMeter();
+	const float pitch = g_Config.fCameraPitch * (3.14159265f / 180.0f);
+	const float s = sinf(pitch);
+	const float c = cosf(pitch);
+	const float offsetY = s * g_Config.fCameraDistance + c * g_Config.fCameraHeight;
+	const float offsetZ = c * g_Config.fCameraDistance - s * g_Config.fCameraHeight;
+
+	// The camera's rotation around X, and its translation (the offsets, rotated by it).
+	const float sr = mirrorPitch ? -s : s;
+	const float rot[3][3] = {
+		{ 1.0f, 0.0f, 0.0f },
+		{ 0.0f, c, -sr },
+		{ 0.0f, sr, c },
+	};
+	const float offset[3] = {
+		-g_Config.fCameraSide * scale * mirrorX,
+		-offsetY * scale * mirrorY,
+		offsetZ * scale * mirrorZ,
+	};
+
+	// view space -> camera: rotate each row of the 4x3 (the three axes and the translation), then move.
+	for (int r = 0; r < 4; r++) {
+		const float *row = v + r * 3;
+		for (int i = 0; i < 3; i++) {
+			temp[r * 3 + i] = rot[i][0] * row[0] + rot[i][1] * row[1] + rot[i][2] * row[2];
+		}
+	}
+	for (int i = 0; i < 3; i++) {
+		temp[9 + i] += rot[i][0] * offset[0] + rot[i][1] * offset[1] + rot[i][2] * offset[2];
+	}
+	return temp;
 }

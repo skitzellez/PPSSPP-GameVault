@@ -16,12 +16,15 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 
 #include "Common/Data/Text/Parsers.h"
 #include "Common/StringUtils.h"
 #include "Core/Debugger/WebSocket/WebSocketUtils.h"
 #include "Core/MemMap.h"
+#include "Core/MIPS/MeCore.h"
+#include "Core/MIPS/MIPS.h"
 
 inline void DebuggerJsonAddTicket(JsonWriter &writer, const JsonGet &data) {
 	const JsonNode *value = data.get("ticket");
@@ -171,6 +174,65 @@ bool DebuggerRequest::ParamU32(const char *name, uint32_t *out, bool allowFloatB
 	else
 		Fail(StringFromFormat("Could not parse '%s' parameter: integer required", name));
 	return false;
+}
+
+bool DebuggerRequest::ParamF64(const char *name, double *out, DebuggerParamType type) {
+	const bool required = type == DebuggerParamType::REQUIRED || type == DebuggerParamType::REQUIRED_LOOSE;
+
+	const JsonNode *node = data.get(name);
+	if (!node) {
+		if (required)
+			Fail(StringFromFormat("Missing '%s' parameter", name));
+		return !required;
+	}
+
+	const auto tag = node->value.getTag();
+	if (tag == JSON_NUMBER) {
+		*out = node->value.toNumber();
+		return true;
+	}
+	if (tag == JSON_STRING) {
+		// Same escape hatch as the integer params: a string for values a JSON number would mangle.
+		const char *s = node->value.toString();
+		char *end = nullptr;
+		const double val = strtod(s, &end);
+		if (end != s && *end == '\0') {
+			*out = val;
+			return true;
+		}
+		Fail(StringFromFormat("Could not parse '%s' parameter: number required", name));
+		return false;
+	}
+	if (tag == JSON_NULL && !required) {
+		return false;
+	}
+
+	Fail(StringFromFormat("Invalid '%s' parameter type", name));
+	return false;
+}
+
+bool DebuggerRequest::ParamCPU(bool *mediaEngine) {
+	std::string cpu = "main";
+	if (!ParamString("cpu", &cpu, DebuggerParamType::OPTIONAL))
+		return false;
+	if (cpu != "main" && cpu != "me") {
+		Fail("Invalid 'cpu' parameter, must be main or me");
+		return false;
+	}
+	*mediaEngine = cpu == "me";
+	return true;
+}
+
+MIPSDebugInterface *DebuggerCPUFromRequest(DebuggerRequest &req) {
+	bool mediaEngine;
+	if (!req.ParamCPU(&mediaEngine))
+		return nullptr;
+	if (!mediaEngine)
+		return currentDebugMIPS;
+	MIPSDebugInterface *me = MeCore::GetDebugInterface();
+	if (!me)
+		req.Fail("The Media Engine isn't emulated");
+	return me;
 }
 
 bool DebuggerRequest::ParamBool(const char *name, bool *out, DebuggerParamType type) {

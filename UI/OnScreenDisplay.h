@@ -27,6 +27,7 @@ private:
 	struct ClickZone {
 		int index;
 		Bounds bounds;
+		bool cancel;  // A progress bar's cancel button.
 	};
 
 	// Argh, would really like to avoid this.
@@ -38,7 +39,7 @@ class OSDOverlayScreen : public UIScreen {
 public:
 	const char *tag() const override { return "OSDOverlayScreen"; }
 
-	bool UnsyncTouch(const TouchInput &touch) override;
+	bool touch(const TouchInput &touch) override;
 
 	void CreateViews() override;
 	void DrawForeground(UIContext &ui) override;
