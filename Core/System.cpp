@@ -642,7 +642,9 @@ static bool CPU_Init(FileLoader *fileLoader, IdentifiedFileType type, std::strin
 
 		Path logPath = g_logManager.GetLogFilePath();
 
+#if !PPSSPP_PLATFORM(UWP)   // Game Vault: its log is always on, for problem reports; players need no message at every start
 		g_OSD.Show(OSDType::MESSAGE_INFO, ApplySafeSubstitutions("%1: %2", dev->T("Log to file"), g_logManager.GetLogFilePath().ToVisualString()), 0.0f, "log_to_file");
+#endif
 		if (System_GetPropertyBool(SYSPROP_CAN_SHOW_FILE)) {
 			g_OSD.SetClickCallback("log_to_file", [logPath]() {
 				System_ShowFileInFolder(logPath);

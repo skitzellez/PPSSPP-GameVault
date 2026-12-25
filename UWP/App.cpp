@@ -127,10 +127,9 @@ void App::InitialPPSSPP() {
 	g_Config.SetSearchPath(GetSysDirectory(DIRECTORY_SYSTEM));
 	g_Config.Load();
 
-	if (g_Config.bFirstRun) {
-		// Clear `memStickDirectory` to show memory stick screen on first start
-		g_Config.memStickDirectory.clear();
-	}
+	// Game Vault: the memory stick is always this app's own folder, from the very first start. It was cleared here to
+	// show the memory stick screen, but Game Vault starts a game right away: nobody picked a folder, the settings could
+	// not be saved ("can't write ini '/PSP/SYSTEM/ppsspp.ini'") and every start was a first start again.
 
 	// Since we don't have any async operation in `NativeInit`
 	// it's better to call it here

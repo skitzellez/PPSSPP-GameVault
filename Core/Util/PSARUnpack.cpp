@@ -1852,6 +1852,16 @@ bool AutoInstallFirmwareFromDisc() {
 	// Otherwise there's either nothing installed or only a partial install like the fonts, and
 	// the disc's firmware is an upgrade either way.
 
+	// Game Vault: one that could not be installed is not tried again at every start of the game (it reads the whole
+	// updater each time, and a red box told the player about it, though games play without it)
+	const Path failedFile = nandRoot / "firmware_not_installable.txt";
+	const std::string failedKey = StringFromFormat("%s model %d", discVersion.c_str(), (int)EmulatedModelGeneration());
+	std::string failedBefore;
+	if (File::ReadTextFileToString(failedFile, &failedBefore) && failedBefore.find(failedKey) != std::string::npos) {
+		INFO_LOG(Log::Loader, "Firmware %s from the disc could not be installed before, not tried again", discVersion.c_str());
+		return false;
+	}
+
 	INFO_LOG(Log::Loader, "Auto-installing firmware %s from the disc (installed: '%s')",
 		discVersion.c_str(), installed.version.c_str());
 
@@ -1875,8 +1885,9 @@ bool AutoInstallFirmwareFromDisc() {
 	g_OSD.RemoveProgressBar(AUTO_INSTALL_OSD_ID, success, 0.0f);
 
 	if (!success) {
-		ERROR_LOG(Log::Loader, "Failed to install the firmware from the disc: %s", error.c_str());
-		g_OSD.Show(OSDType::MESSAGE_ERROR, sy->T("Firmware installation failed"), error, 5.0f);
+		WARN_LOG(Log::Loader, "Failed to install the firmware from the disc: %s", error.c_str());
+		File::CreateFullPath(nandRoot);
+		File::WriteStringToFile(true, failedBefore + failedKey + "\n", failedFile);
 		return false;
 	}
 

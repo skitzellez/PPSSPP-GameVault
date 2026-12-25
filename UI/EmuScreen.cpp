@@ -498,7 +498,7 @@ void EmuScreen::bootComplete() {
 		SetAutomationReady();
 	}
 
-#ifndef MOBILE_DEVICE
+#if !defined(MOBILE_DEVICE) && !PPSSPP_PLATFORM(UWP)   // (Game Vault: no ESC key on an Xbox controller)
 	if (g_Config.bFirstRun) {
 		g_OSD.Show(OSDType::MESSAGE_INFO, sc->T("PressESC", "Press ESC to open the pause menu"));
 	}
